@@ -19,9 +19,12 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private lateinit var backend: Backend
     private lateinit var status: TextView
+    private lateinit var connectButton: Button
+    private lateinit var disconnectButton: Button
     private var config: Config? = null
     private val tunnel = AppTunnel()
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var operationInProgress = false
     private val importCode = 41
     private val vpnCode = 42
 
@@ -40,7 +43,7 @@ class MainActivity : Activity() {
             setTextColor(0xFF202020.toInt())
         }
         status = TextView(this).apply {
-            text = "Desconectado\nImporte uma configuração WireGuard para começar."
+            text = "Desconectado\\nImporte uma configuração WireGuard para começar."
             textSize = 16f
             setTextColor(0xFF555555.toInt())
             setPadding(0, 28, 0, 28)
@@ -48,6 +51,7 @@ class MainActivity : Activity() {
         val importButton = Button(this).apply {
             text = "IMPORTAR CONFIGURAÇÃO (.conf)"
             setOnClickListener {
+                if (operationInProgress) return@setOnClickListener
                 val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
@@ -55,16 +59,17 @@ class MainActivity : Activity() {
                 startActivityForResult(pick, importCode)
             }
         }
-        val connectButton = Button(this).apply {
+        connectButton = Button(this).apply {
             text = "CONECTAR"
             setOnClickListener { connect() }
         }
-        val disconnectButton = Button(this).apply {
+        disconnectButton = Button(this).apply {
             text = "DESCONECTAR"
             setOnClickListener { disconnect() }
+            isEnabled = false
         }
         val note = TextView(this).apply {
-            text = "O IP só muda quando existe um servidor VPN válido na configuração. O app não fornece servidores."
+            text = "“Túnel ativo” só confirma que o Android criou a VPN; não garante internet nem troca do IP. Se a internet ficar lenta ou parar, desconecte: o perfil ou servidor pode estar indisponível."
             textSize = 13f
             setTextColor(0xFF777777.toInt())
             setPadding(0, 28, 0, 0)
@@ -78,6 +83,12 @@ class MainActivity : Activity() {
         setContentView(page)
     }
 
+    private fun setBusy(busy: Boolean) {
+        operationInProgress = busy
+        connectButton.isEnabled = !busy && config != null
+        disconnectButton.isEnabled = !busy
+    }
+
     @Deprecated("Deprecated in Android API; retained for broad device compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -89,36 +100,54 @@ class MainActivity : Activity() {
                     config = Config.parse(stream)
                 }
                 status.text = "Configuração importada. Pronto para conectar."
+                connectButton.isEnabled = true
                 Toast.makeText(this, "Configuração carregada", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 config = null
+                connectButton.isEnabled = false
                 status.text = "Falha ao ler a configuração."
                 Toast.makeText(this, e.message ?: "Arquivo inválido", Toast.LENGTH_LONG).show()
             }
         } else if (requestCode == vpnCode) {
             if (resultCode == RESULT_OK) startTunnel()
-            else status.text = "Permissão VPN não concedida."
+            else {
+                status.text = "Permissão VPN não concedida."
+                setBusy(false)
+            }
         }
     }
 
     private fun connect() {
+        if (operationInProgress) return
         if (config == null) {
             Toast.makeText(this, "Importe um arquivo .conf primeiro.", Toast.LENGTH_LONG).show()
             return
         }
+        setBusy(true)
+        status.text = "Preparando túnel..."
         val permission = VpnService.prepare(this)
         if (permission != null) startActivityForResult(permission, vpnCode) else startTunnel()
     }
 
     private fun startTunnel() {
-        val current = config ?: return
-        status.text = "Conectando..."
+        val current = config ?: run {
+            setBusy(false)
+            return
+        }
+        status.text = "Ativando túnel..."
         ioExecutor.execute {
             try {
                 backend.setState(tunnel, Tunnel.State.UP, current)
+                runOnUiThread {
+                    status.text = "Túnel ativo. Internet e IP externo ainda não foram verificados."
+                    setBusy(false)
+                    connectButton.isEnabled = false
+                    disconnectButton.isEnabled = true
+                }
             } catch (e: Exception) {
                 runOnUiThread {
-                    status.text = "Não foi possível conectar."
+                    status.text = "Não foi possível ativar o túnel."
+                    setBusy(false)
                     Toast.makeText(this, e.message ?: "Erro no túnel", Toast.LENGTH_LONG).show()
                 }
             }
@@ -126,14 +155,22 @@ class MainActivity : Activity() {
     }
 
     private fun disconnect() {
-        status.text = "Desconectando..."
+        if (operationInProgress) return
+        setBusy(true)
+        status.text = "Desativando túnel..."
         ioExecutor.execute {
             try {
                 backend.setState(tunnel, Tunnel.State.DOWN, null)
-                runOnUiThread { status.text = "Desconectado." }
+                runOnUiThread {
+                    status.text = "Desconectado."
+                    setBusy(false)
+                    connectButton.isEnabled = config != null
+                    disconnectButton.isEnabled = false
+                }
             } catch (e: Exception) {
                 runOnUiThread {
                     status.text = "Falha ao desconectar."
+                    setBusy(false)
                     Toast.makeText(this, e.message ?: "Erro ao desconectar", Toast.LENGTH_LONG).show()
                 }
             }
@@ -149,7 +186,11 @@ class MainActivity : Activity() {
         override fun getName(): String = "IPSwitch"
         override fun onStateChange(newState: Tunnel.State) {
             runOnUiThread {
-                status.text = if (newState == Tunnel.State.UP) "Conectado." else "Desconectado."
+                if (newState == Tunnel.State.UP) {
+                    status.text = "Túnel ativo. Internet e IP externo ainda não foram verificados."
+                } else {
+                    status.text = "Desconectado."
+                }
             }
         }
     }
