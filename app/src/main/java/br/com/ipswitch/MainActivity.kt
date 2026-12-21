@@ -13,12 +13,15 @@ import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
 import java.io.InputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var backend: Backend
     private lateinit var status: TextView
     private var config: Config? = null
     private val tunnel = AppTunnel()
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val importCode = 41
     private val vpnCode = 42
 
@@ -92,8 +95,9 @@ class MainActivity : Activity() {
                 status.text = "Falha ao ler a configuração."
                 Toast.makeText(this, e.message ?: "Arquivo inválido", Toast.LENGTH_LONG).show()
             }
-        } else if (requestCode == vpnCode && resultCode == RESULT_OK) {
-            startTunnel()
+        } else if (requestCode == vpnCode) {
+            if (resultCode == RESULT_OK) startTunnel()
+            else status.text = "Permissão VPN não concedida."
         }
     }
 
@@ -107,23 +111,38 @@ class MainActivity : Activity() {
     }
 
     private fun startTunnel() {
-        try {
-            val current = config ?: return
-            status.text = "Conectando..."
-            backend.setState(tunnel, Tunnel.State.UP, current)
-        } catch (e: Exception) {
-            status.text = "Não foi possível conectar."
-            Toast.makeText(this, e.message ?: "Erro no túnel", Toast.LENGTH_LONG).show()
+        val current = config ?: return
+        status.text = "Conectando..."
+        ioExecutor.execute {
+            try {
+                backend.setState(tunnel, Tunnel.State.UP, current)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    status.text = "Não foi possível conectar."
+                    Toast.makeText(this, e.message ?: "Erro no túnel", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
     private fun disconnect() {
-        try {
-            backend.setState(tunnel, Tunnel.State.DOWN, null)
-            status.text = "Desconectado."
-        } catch (e: Exception) {
-            Toast.makeText(this, e.message ?: "Erro ao desconectar", Toast.LENGTH_LONG).show()
+        status.text = "Desconectando..."
+        ioExecutor.execute {
+            try {
+                backend.setState(tunnel, Tunnel.State.DOWN, null)
+                runOnUiThread { status.text = "Desconectado." }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    status.text = "Falha ao desconectar."
+                    Toast.makeText(this, e.message ?: "Erro ao desconectar", Toast.LENGTH_LONG).show()
+                }
+            }
         }
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdown()
+        super.onDestroy()
     }
 
     private inner class AppTunnel : Tunnel {
